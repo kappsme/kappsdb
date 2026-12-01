@@ -1181,3 +1181,35 @@ SET @ill_sql := IF(@ill_idx = 0, 'ALTER TABLE inv_lotes_log ADD INDEX idx_fecha 
 PREPARE ill_stmt FROM @ill_sql;
 EXECUTE ill_stmt;
 DEALLOCATE PREPARE ill_stmt;
+
+
+-- ---------------------------------------------------------------------
+-- 2026-11-30  BARBERÍAS: un cobro pagado con varias formas de pago
+--   (parte en efectivo, parte por SINPE, etc.).
+--   SOLO AGREGA la tabla brb_cobro_pagos y la llena con una fila por cada
+--   cobro que ya existe (su forma de pago por el total). No modifica
+--   tablas existentes ni datos, y no toca otros módulos ni kapps_db.
+--   Cada cobro tiene una fila por forma de pago; la suma es su total.
+--   brb_cobros.forma_pago queda con la forma si es una sola, o 'mixto'.
+--   Los reportes por forma de pago salen de esta tabla.
+--   Ejecutar con el esquema de datos seleccionado (USE tx; o USE tx_pre;).
+--   Idempotente: correrlo antes de desplegar TX y otra vez justo después
+--   (llena los cobros que se hayan hecho entre ambos pasos).
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS brb_cobro_pagos (
+    id              INT NOT NULL AUTO_INCREMENT,
+    cobro_id        INT NOT NULL,
+    forma_pago      VARCHAR(14) NOT NULL COMMENT 'efectivo | sinpe | tarjeta | transferencia',
+    monto           DECIMAL(10,2) NOT NULL,
+    referencia      VARCHAR(60) NULL COMMENT 'Comprobante SINPE, transferencia o voucher',
+    PRIMARY KEY (id),
+    KEY ix_brb_cp_cobro (cobro_id),
+    KEY ix_brb_cp_forma (forma_pago),
+    CONSTRAINT fk_brb_cp_cobro FOREIGN KEY (cobro_id) REFERENCES brb_cobros (id) ON DELETE CASCADE
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+INSERT INTO brb_cobro_pagos (cobro_id, forma_pago, monto, referencia)
+SELECT k.id, k.forma_pago, k.total, k.referencia
+FROM brb_cobros k
+WHERE k.forma_pago <> 'mixto'
+  AND NOT EXISTS (SELECT 1 FROM brb_cobro_pagos p WHERE p.cobro_id = k.id);
