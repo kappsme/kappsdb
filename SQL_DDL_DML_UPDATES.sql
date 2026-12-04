@@ -1213,3 +1213,38 @@ SELECT k.id, k.forma_pago, k.total, k.referencia
 FROM brb_cobros k
 WHERE k.forma_pago <> 'mixto'
   AND NOT EXISTS (SELECT 1 FROM brb_cobro_pagos p WHERE p.cobro_id = k.id);
+
+
+-- ---------------------------------------------------------------------
+-- 2026-12-04  Ingreso con Apple + Google y Apple ENCENDIDOS por defecto
+--   Parámetro por kapp 'Login con Apple' (módulo 6 CONFIGURACION), igual
+--   que 'Login con Google': aparece en Admin › Parámetros de cada KAPP.
+--   Ambos pasan a default_value = 1: una KAPP sin valor propio los tiene
+--   encendidos (quien ya lo apagó en Admin conserva su valor).
+--   accounts.apple_sub: cuenta de Apple vinculada (claim sub), única en
+--   toda la base. Se llena la primera vez que el usuario entra con Apple
+--   (por correo verificado) y se borra si cambia el correo.
+--   Idempotente.
+-- ---------------------------------------------------------------------
+INSERT INTO kapps_db.tx_params_cat
+    (module_id, nombre, descripcion, estado, html_type, category, customizable, required, `system`, default_value)
+SELECT 6, 'Login con Apple', 'Permite ingresar con una cuenta de Apple', 1, 'CHECKBOX', 'PARAMETERS', 1, 1, 1, '1'
+FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.tx_params_cat WHERE module_id = 6 AND nombre = 'Login con Apple');
+
+UPDATE kapps_db.tx_params_cat SET default_value = '1'
+ WHERE module_id = 6 AND nombre IN ('Login con Google', 'Login con Apple');
+
+SET @ap_col := (SELECT COUNT(*) FROM information_schema.columns
+                 WHERE table_schema = 'kapps_db' AND table_name = 'accounts' AND column_name = 'apple_sub');
+SET @ap_sql := IF(@ap_col = 0, 'ALTER TABLE kapps_db.accounts ADD COLUMN apple_sub VARCHAR(64) NULL COMMENT ''Cuenta de Apple vinculada (claim sub)''', 'SELECT 1');
+PREPARE ap_stmt FROM @ap_sql;
+EXECUTE ap_stmt;
+DEALLOCATE PREPARE ap_stmt;
+
+SET @ap_idx := (SELECT COUNT(*) FROM information_schema.statistics
+                 WHERE table_schema = 'kapps_db' AND table_name = 'accounts' AND index_name = 'uq_accounts_apple_sub');
+SET @ap_sql := IF(@ap_idx = 0, 'ALTER TABLE kapps_db.accounts ADD UNIQUE KEY uq_accounts_apple_sub (apple_sub)', 'SELECT 1');
+PREPARE ap_stmt FROM @ap_sql;
+EXECUTE ap_stmt;
+DEALLOCATE PREPARE ap_stmt;
