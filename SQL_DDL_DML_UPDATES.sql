@@ -1497,3 +1497,13 @@ CREATE TABLE IF NOT EXISTS kapps_db.saas_comprobantes (
     contenido   MEDIUMBLOB NOT NULL,
     PRIMARY KEY (pago_id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+
+-- 2026-12-04  SaaS: parámetros del SINPE directo con comprobante (se configuran en Admin, Planes SaaS > Parámetros). Vacíos = la opción no se ofrece.
+INSERT INTO kapps_db.saas_parametros (clave, valor)
+SELECT 'sinpe_numero', '' FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_parametros WHERE clave = 'sinpe_numero');
+
+INSERT INTO kapps_db.saas_parametros (clave, valor)
+SELECT 'sinpe_titular', '' FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_parametros WHERE clave = 'sinpe_titular');
