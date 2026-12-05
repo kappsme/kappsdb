@@ -1509,5 +1509,13 @@ SELECT 'sinpe_titular', '' FROM DUAL
 WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_parametros WHERE clave = 'sinpe_titular');
 
 
--- 2026-12-04  SaaS: el canal 'whatsapp' (8 caracteres) no cabía en brb_notificaciones.canal VARCHAR(6). MODIFY es idempotente.
-ALTER TABLE brb_notificaciones MODIFY canal VARCHAR(10) NOT NULL COMMENT 'email | sms | whatsapp';
+-- 2026-12-04  SaaS: el canal 'whatsapp' (8 caracteres) no cabía en brb_notificaciones.canal VARCHAR(6).
+-- Solo se ensancha si aún mide menos de 10; conserva juego de caracteres, collation y NOT NULL sin default.
+SET @wa_len := (SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns
+                 WHERE table_schema = DATABASE() AND table_name = 'brb_notificaciones' AND column_name = 'canal');
+SET @wa_sql := IF(@wa_len IS NOT NULL AND @wa_len < 10,
+    "ALTER TABLE brb_notificaciones MODIFY canal VARCHAR(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL COMMENT 'email | sms | whatsapp'",
+    'SELECT 1');
+PREPARE wa_stmt FROM @wa_sql;
+EXECUTE wa_stmt;
+DEALLOCATE PREPARE wa_stmt;
