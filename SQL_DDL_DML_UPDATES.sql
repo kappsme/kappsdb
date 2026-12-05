@@ -1507,3 +1507,7 @@ WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_parametros WHERE clave = 'sinpe_nu
 INSERT INTO kapps_db.saas_parametros (clave, valor)
 SELECT 'sinpe_titular', '' FROM DUAL
 WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_parametros WHERE clave = 'sinpe_titular');
+
+
+-- 2026-12-04  SaaS: el canal 'whatsapp' (8 caracteres) no cabía en brb_notificaciones.canal VARCHAR(6). MODIFY es idempotente.
+ALTER TABLE brb_notificaciones MODIFY canal VARCHAR(10) NOT NULL COMMENT 'email | sms | whatsapp';
