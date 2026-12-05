@@ -1248,3 +1248,208 @@ SET @ap_sql := IF(@ap_idx = 0, 'ALTER TABLE kapps_db.accounts ADD UNIQUE KEY uq_
 PREPARE ap_stmt FROM @ap_sql;
 EXECUTE ap_stmt;
 DEALLOCATE PREPARE ap_stmt;
+
+
+-- ---------------------------------------------------------------------
+-- 2026-12-04  SaaS planes (Free / Pro / Deluxe) autoservicio
+--   Tablas del esquema común (kapps_db), todas InnoDB. Sin FK hacia
+--   kapps (MyISAM): kapp_id es una referencia lógica.
+--   Límites: valor NULL = ilimitado; los booleanos van como 0/1.
+--   Semillas: Free, Pro y Deluxe (inactivo), add-ons y parámetros.
+--   Idempotente.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS kapps_db.saas_planes (
+    id                  INT NOT NULL AUTO_INCREMENT,
+    codigo              VARCHAR(20) NOT NULL COMMENT 'free | pro | deluxe',
+    nombre              VARCHAR(60) NOT NULL,
+    descripcion         VARCHAR(255) NULL,
+    precio_mensual      DECIMAL(12,2) NOT NULL DEFAULT 0,
+    moneda              CHAR(3) NOT NULL DEFAULT 'CRC',
+    precio_incluye_iva  TINYINT NOT NULL DEFAULT 1,
+    onvo_price_id       VARCHAR(80) NULL,
+    dias_prueba         INT NOT NULL DEFAULT 0,
+    visible             TINYINT NOT NULL DEFAULT 0,
+    activo              TINYINT NOT NULL DEFAULT 1,
+    orden               INT NOT NULL DEFAULT 0,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_saas_planes_codigo (codigo)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_plan_limites (
+    plan_id     INT NOT NULL,
+    clave       VARCHAR(40) NOT NULL,
+    valor       INT NULL COMMENT 'NULL = ilimitado',
+    PRIMARY KEY (plan_id, clave),
+    CONSTRAINT fk_saas_pl_plan FOREIGN KEY (plan_id) REFERENCES kapps_db.saas_planes (id) ON DELETE CASCADE
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_addons (
+    id              INT NOT NULL AUTO_INCREMENT,
+    codigo          VARCHAR(30) NOT NULL,
+    nombre          VARCHAR(60) NOT NULL,
+    precio_mensual  DECIMAL(12,2) NOT NULL DEFAULT 0,
+    onvo_price_id   VARCHAR(80) NULL,
+    clave           VARCHAR(40) NOT NULL COMMENT 'Clave de límite que modifica',
+    incremento      INT NOT NULL DEFAULT 1,
+    activo          TINYINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_saas_addons_codigo (codigo)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_plan_addons (
+    plan_id     INT NOT NULL,
+    addon_id    INT NOT NULL,
+    PRIMARY KEY (plan_id, addon_id),
+    CONSTRAINT fk_saas_pa_plan FOREIGN KEY (plan_id) REFERENCES kapps_db.saas_planes (id) ON DELETE CASCADE,
+    CONSTRAINT fk_saas_pa_addon FOREIGN KEY (addon_id) REFERENCES kapps_db.saas_addons (id) ON DELETE CASCADE
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_suscripciones (
+    id                      INT NOT NULL AUTO_INCREMENT,
+    kapp_id                 INT NOT NULL,
+    plan_id                 INT NOT NULL,
+    estado                  ENUM('activa','pendiente_pago','morosa','cancelada_fin_periodo','degradada') NOT NULL DEFAULT 'activa',
+    onvo_customer_id        VARCHAR(80) NULL,
+    onvo_subscription_id    VARCHAR(80) NULL,
+    onvo_payment_method_id  VARCHAR(80) NULL,
+    periodo_fin             DATETIME NULL,
+    gracia_hasta            DATETIME NULL,
+    pro_pendiente_desde     DATETIME NULL,
+    valores_previos         TEXT NULL COMMENT 'JSON con licencias/caja previas a aplicar el plan',
+    creado                  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    actualizado             DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_saas_susc_kapp (kapp_id),
+    KEY ix_saas_susc_plan (plan_id),
+    KEY ix_saas_susc_estado (estado),
+    CONSTRAINT fk_saas_susc_plan FOREIGN KEY (plan_id) REFERENCES kapps_db.saas_planes (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_suscripcion_addons (
+    suscripcion_id  INT NOT NULL,
+    addon_id        INT NOT NULL,
+    cantidad        INT NOT NULL DEFAULT 1,
+    origen          ENUM('admin','onvo') NOT NULL DEFAULT 'admin',
+    PRIMARY KEY (suscripcion_id, addon_id),
+    CONSTRAINT fk_saas_sa_susc FOREIGN KEY (suscripcion_id) REFERENCES kapps_db.saas_suscripciones (id) ON DELETE CASCADE,
+    CONSTRAINT fk_saas_sa_addon FOREIGN KEY (addon_id) REFERENCES kapps_db.saas_addons (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_eventos_onvo (
+    id          INT NOT NULL AUTO_INCREMENT,
+    event_id    VARCHAR(80) NOT NULL,
+    tipo        VARCHAR(60) NOT NULL,
+    payload     TEXT NULL,
+    procesado   TINYINT NOT NULL DEFAULT 0,
+    recibido    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_saas_ev_event (event_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_registros (
+    id          INT NOT NULL AUTO_INCREMENT,
+    token       VARCHAR(80) NOT NULL,
+    email       VARCHAR(255) NOT NULL,
+    datos       TEXT NULL COMMENT 'JSON con los datos del registro',
+    plan_codigo VARCHAR(20) NOT NULL,
+    ip          VARCHAR(45) NULL,
+    expira      DATETIME NOT NULL,
+    usado       TINYINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_saas_reg_token (token),
+    KEY ix_saas_reg_email (email)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_cobros (
+    id              INT NOT NULL AUTO_INCREMENT,
+    kapp_id         INT NOT NULL,
+    suscripcion_id  INT NULL,
+    onvo_id         VARCHAR(80) NOT NULL,
+    monto           DECIMAL(12,2) NOT NULL,
+    moneda          CHAR(3) NOT NULL DEFAULT 'CRC',
+    fecha           DATETIME NOT NULL,
+    tipo            ENUM('inicial','renovacion') NOT NULL DEFAULT 'inicial',
+    alerta          TINYINT NOT NULL DEFAULT 0 COMMENT '1 = cobro de suscripción cancelada/degradada (reembolso manual)',
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_saas_cobros_onvo (onvo_id),
+    KEY ix_saas_cobros_kapp (kapp_id),
+    KEY ix_saas_cobros_susc (suscripcion_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_parametros (
+    clave   VARCHAR(40) NOT NULL,
+    valor   VARCHAR(255) NULL,
+    PRIMARY KEY (clave)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_registros_ip (
+    ip      VARCHAR(45) NOT NULL,
+    creado  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    KEY ix_saas_rip_ip (ip, creado)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_tareas (
+    nombre        VARCHAR(40) NOT NULL,
+    ultima_fecha  DATE NULL,
+    PRIMARY KEY (nombre)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+-- Semillas: planes
+INSERT INTO kapps_db.saas_planes (codigo, nombre, descripcion, precio_mensual, moneda, precio_incluye_iva, dias_prueba, visible, activo, orden)
+SELECT 'free', 'Free', 'Plan gratuito', 0, 'CRC', 1, 0, 1, 1, 1 FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_planes WHERE codigo = 'free');
+INSERT INTO kapps_db.saas_planes (codigo, nombre, descripcion, precio_mensual, moneda, precio_incluye_iva, dias_prueba, visible, activo, orden)
+SELECT 'pro', 'Pro', 'Plan Pro', 0, 'CRC', 1, 0, 0, 1, 2 FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_planes WHERE codigo = 'pro');
+INSERT INTO kapps_db.saas_planes (codigo, nombre, descripcion, precio_mensual, moneda, precio_incluye_iva, dias_prueba, visible, activo, orden)
+SELECT 'deluxe', 'Deluxe', 'Plan Deluxe', 0, 'CRC', 1, 0, 0, 0, 3 FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_planes WHERE codigo = 'deluxe');
+
+-- Semillas: límites (Free; Pro y Deluxe comparten valores)
+INSERT INTO kapps_db.saas_plan_limites (plan_id, clave, valor)
+SELECT p.id, v.clave, v.valor
+FROM kapps_db.saas_planes p
+JOIN (
+    SELECT 'free' AS codigo, 'usuarios' AS clave, 1 AS valor UNION ALL
+    SELECT 'free', 'sucursales', 1 UNION ALL
+    SELECT 'free', 'barberos', 1 UNION ALL
+    SELECT 'free', 'citas_dia', 8 UNION ALL
+    SELECT 'free', 'qr', 1 UNION ALL
+    SELECT 'free', 'correo', 1 UNION ALL
+    SELECT 'free', 'whatsapp', 0 UNION ALL
+    SELECT 'free', 'caja', 0 UNION ALL
+    SELECT 'pro', 'usuarios', 4 UNION ALL
+    SELECT 'pro', 'sucursales', 1 UNION ALL
+    SELECT 'pro', 'barberos', 3 UNION ALL
+    SELECT 'pro', 'citas_dia', NULL UNION ALL
+    SELECT 'pro', 'qr', 1 UNION ALL
+    SELECT 'pro', 'correo', 1 UNION ALL
+    SELECT 'pro', 'whatsapp', 1 UNION ALL
+    SELECT 'pro', 'caja', 1 UNION ALL
+    SELECT 'deluxe', 'usuarios', 4 UNION ALL
+    SELECT 'deluxe', 'sucursales', 1 UNION ALL
+    SELECT 'deluxe', 'barberos', 3 UNION ALL
+    SELECT 'deluxe', 'citas_dia', NULL UNION ALL
+    SELECT 'deluxe', 'qr', 1 UNION ALL
+    SELECT 'deluxe', 'correo', 1 UNION ALL
+    SELECT 'deluxe', 'whatsapp', 1 UNION ALL
+    SELECT 'deluxe', 'caja', 1
+) v ON v.codigo = p.codigo
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_plan_limites l WHERE l.plan_id = p.id AND l.clave = v.clave);
+
+-- Semillas: add-ons
+INSERT INTO kapps_db.saas_addons (codigo, nombre, precio_mensual, clave, incremento, activo)
+SELECT 'barbero_extra', 'Barbero extra', 0, 'barberos', 1, 0 FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_addons WHERE codigo = 'barbero_extra');
+INSERT INTO kapps_db.saas_addons (codigo, nombre, precio_mensual, clave, incremento, activo)
+SELECT 'whatsapp', 'WhatsApp', 0, 'whatsapp', 1, 0 FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_addons WHERE codigo = 'whatsapp');
+
+-- Semillas: parámetros y tarea diaria
+INSERT INTO kapps_db.saas_parametros (clave, valor)
+SELECT 'dias_gracia_pago', '7' FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_parametros WHERE clave = 'dias_gracia_pago');
+
+INSERT INTO kapps_db.saas_tareas (nombre, ultima_fecha)
+SELECT 'diaria', '2000-01-01' FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_tareas WHERE nombre = 'diaria');
