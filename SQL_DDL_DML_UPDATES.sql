@@ -1463,3 +1463,37 @@ SET @ck_sql := IF(@ck_idx = 0, 'ALTER TABLE brb_citas ADD KEY ix_brb_citas_kapp_
 PREPARE ck_stmt FROM @ck_sql;
 EXECUTE ck_stmt;
 DEALLOCATE PREPARE ck_stmt;
+
+
+-- 2026-12-04  SaaS: modelo prepago (pagos por SINPE de 1, 3, 6 o 12 meses). saas_pagos_prepago guarda cada pago (SINPE vía ONVO
+--   o SINPE directo con comprobante); saas_comprobantes guarda la imagen o PDF del comprobante (admin y TX son apps separadas).
+CREATE TABLE IF NOT EXISTS kapps_db.saas_pagos_prepago (
+    id                      INT NOT NULL AUTO_INCREMENT,
+    kapp_id                 INT NOT NULL,
+    suscripcion_id          INT NOT NULL,
+    plan_id                 INT NOT NULL,
+    metodo                  ENUM('sinpe_onvo','sinpe_directo') NOT NULL,
+    meses                   TINYINT NOT NULL,
+    monto                   DECIMAL(12,2) NOT NULL,
+    moneda                  CHAR(3) NOT NULL DEFAULT 'CRC',
+    estado                  ENUM('pendiente','pagado','rechazado','vencido') NOT NULL DEFAULT 'pendiente',
+    referencia              VARCHAR(80) NULL,
+    onvo_payment_intent_id  VARCHAR(80) NULL,
+    motivo_rechazo          VARCHAR(255) NULL,
+    creado                  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    resuelto                DATETIME NULL,
+    resuelto_por            VARCHAR(80) NULL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_saas_pp_intent (onvo_payment_intent_id),
+    KEY ix_saas_pp_kapp (kapp_id, estado),
+    KEY ix_saas_pp_susc (suscripcion_id),
+    KEY ix_saas_pp_estado (estado, creado)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_comprobantes (
+    pago_id     INT NOT NULL,
+    mime        VARCHAR(40) NOT NULL,
+    nombre      VARCHAR(120) NOT NULL,
+    contenido   MEDIUMBLOB NOT NULL,
+    PRIMARY KEY (pago_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
