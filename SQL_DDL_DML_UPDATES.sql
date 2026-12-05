@@ -1453,3 +1453,13 @@ WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_parametros WHERE clave = 'dias_gra
 INSERT INTO kapps_db.saas_tareas (nombre, ultima_fecha)
 SELECT 'diaria', '2000-01-01' FROM DUAL
 WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_tareas WHERE nombre = 'diaria');
+
+
+-- 2026-12-04  SaaS: el límite de citas por día cuenta brb_citas por KAPP y día (rango de inicio_utc); sin este índice la
+--   lectura con bloqueo recorría y bloqueaba toda la tabla (todas las KAPPs). Se ejecuta en el esquema de datos de TX.
+SET @ck_idx := (SELECT COUNT(*) FROM information_schema.statistics
+                 WHERE table_schema = DATABASE() AND table_name = 'brb_citas' AND index_name = 'ix_brb_citas_kapp_inicio');
+SET @ck_sql := IF(@ck_idx = 0, 'ALTER TABLE brb_citas ADD KEY ix_brb_citas_kapp_inicio (kapp_id, inicio_utc)', 'SELECT 1');
+PREPARE ck_stmt FROM @ck_sql;
+EXECUTE ck_stmt;
+DEALLOCATE PREPARE ck_stmt;
