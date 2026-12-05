@@ -1762,22 +1762,23 @@ EXECUTE pp_stmt;
 DEALLOCATE PREPARE pp_stmt;
 
 -- Migración: cada plan existente -> su v1 (precio y onvo_price_id actuales; publicada solo si hay suscripciones)
-INSERT INTO kapps_db.saas_plan_versiones (plan_id, numero, codigo, precio_mensual, wa_incluidos, estado, onvo_price_id, publicado)
+INSERT INTO kapps_db.saas_plan_versiones (plan_id, numero, codigo, precio_mensual, wa_incluidos, estado, onvo_price_id, publicado, publicado_por)
 SELECT p.id, 1, CONCAT(UPPER(p.codigo), '-v1'), p.precio_mensual,
        CASE p.codigo WHEN 'pro' THEN 200 WHEN 'deluxe' THEN 500 ELSE 0 END,
        IF(EXISTS (SELECT 1 FROM kapps_db.saas_suscripciones s WHERE s.plan_id = p.id), 'publicada', 'borrador'),
        p.onvo_price_id,
-       IF(EXISTS (SELECT 1 FROM kapps_db.saas_suscripciones s WHERE s.plan_id = p.id), NOW(), NULL)
+       IF(EXISTS (SELECT 1 FROM kapps_db.saas_suscripciones s WHERE s.plan_id = p.id), NOW(), NULL),
+       IF(EXISTS (SELECT 1 FROM kapps_db.saas_suscripciones s WHERE s.plan_id = p.id), 'migracion', NULL)
 FROM kapps_db.saas_planes p
 WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_plan_versiones v WHERE v.plan_id = p.id AND v.numero = 1);
 
--- Límites de cada v1: copia de los límites actuales del plan
+-- Límites de cada v1: copia de los límites actuales del plan, una sola vez (solo si la versión aún no tiene límites)
 INSERT INTO kapps_db.saas_plan_version_limites (version_id, clave, valor)
 SELECT v.id, l.clave, l.valor
 FROM kapps_db.saas_plan_versiones v
 JOIN kapps_db.saas_plan_limites l ON l.plan_id = v.plan_id
 WHERE v.numero = 1
-  AND NOT EXISTS (SELECT 1 FROM kapps_db.saas_plan_version_limites x WHERE x.version_id = v.id AND x.clave = l.clave);
+  AND NOT EXISTS (SELECT 1 FROM kapps_db.saas_plan_version_limites x WHERE x.version_id = v.id);
 
 -- Semilla de DELUXE-v1 (3 sucursales, 10 barberos, citas ilimitadas, caja): solo rellena claves que no existan
 INSERT INTO kapps_db.saas_plan_version_limites (version_id, clave, valor)
@@ -1789,19 +1790,33 @@ JOIN (
     SELECT 'citas_dia', NULL UNION ALL
     SELECT 'caja', 1
 ) d
-WHERE v.codigo = 'DELUXE-v1'
+WHERE v.codigo = 'DELUXE-v1' AND v.estado = 'borrador'
   AND NOT EXISTS (SELECT 1 FROM kapps_db.saas_plan_version_limites x WHERE x.version_id = v.id AND x.clave = d.clave);
 
--- Cada suscripción existente apunta a la v1 de su plan
+-- Cada suscripción sin versión apunta a la v1 de su plan, solo mientras v1 sea la versión vigente del plan
+-- (publicada, o borrador única sin versiones posteriores); si el catálogo ya avanzó, no se toca.
 UPDATE kapps_db.saas_suscripciones s
 JOIN kapps_db.saas_plan_versiones v ON v.plan_id = s.plan_id AND v.numero = 1
-SET s.plan_version_id = v.id
-WHERE s.plan_version_id IS NULL;
+SET s.plan_version_id = v.id, s.actualizado = s.actualizado
+WHERE s.plan_version_id IS NULL
+  AND (v.estado = 'publicada'
+       OR (v.estado = 'borrador'
+           AND NOT EXISTS (SELECT 1 FROM kapps_db.saas_plan_versiones o WHERE o.plan_id = v.plan_id AND o.numero > 1)));
 
 UPDATE kapps_db.saas_pagos_prepago pp
 JOIN kapps_db.saas_plan_versiones v ON v.plan_id = pp.plan_id AND v.numero = 1
 SET pp.plan_version_id = v.id
-WHERE pp.plan_version_id IS NULL;
+WHERE pp.plan_version_id IS NULL
+  AND (v.estado = 'publicada'
+       OR (v.estado = 'borrador'
+           AND NOT EXISTS (SELECT 1 FROM kapps_db.saas_plan_versiones o WHERE o.plan_id = v.plan_id AND o.numero > 1)));
+
+-- Si una v1 borrador ya tiene suscripciones y es la única versión del plan, pasa a publicada (suscriptor llegado después de la migración)
+UPDATE kapps_db.saas_plan_versiones v
+SET v.estado = 'publicada', v.publicado = NOW(), v.publicado_por = 'migracion'
+WHERE v.numero = 1 AND v.estado = 'borrador'
+  AND EXISTS (SELECT 1 FROM kapps_db.saas_suscripciones s WHERE s.plan_version_id = v.id)
+  AND NOT EXISTS (SELECT 1 FROM kapps_db.saas_plan_versiones o WHERE o.plan_id = v.plan_id AND o.numero > 1);
 
 -- Semillas: paquetes de WhatsApp (todo borrador, vigencia 30 días)
 INSERT INTO kapps_db.saas_paquetes (codigo, tipo, activo)
