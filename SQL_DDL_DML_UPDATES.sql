@@ -1519,3 +1519,327 @@ SET @wa_sql := IF(@wa_len IS NOT NULL AND @wa_len < 10,
 PREPARE wa_stmt FROM @wa_sql;
 EXECUTE wa_stmt;
 DEALLOCATE PREPARE wa_stmt;
+
+
+
+-- ---------------------------------------------------------------------
+-- 2026-12-05  SaaS: catálogo versionado (planes y paquetes de WhatsApp), saldo por lotes, compras, términos,
+--   reembolsos y alertas. Nada rige hasta «Publicar»: todo nace 'borrador'. Única excepción: la v1 de un plan que
+--   ya tiene suscripciones nace 'publicada' (para que siga funcionando igual). Las v1 se construyen DESDE las filas
+--   actuales de saas_planes / saas_plan_limites (valores del usuario); las semillas solo rellenan lo que no existe.
+--   No se actualiza ni se borra nada existente. Idempotente.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS kapps_db.saas_plan_versiones (
+    id              INT NOT NULL AUTO_INCREMENT,
+    plan_id         INT NOT NULL,
+    numero          INT NOT NULL,
+    codigo          VARCHAR(30) NOT NULL COMMENT 'PLAN-vN, p. ej. PRO-v1',
+    precio_mensual  DECIMAL(12,2) NOT NULL DEFAULT 0,
+    wa_incluidos    INT NOT NULL DEFAULT 0 COMMENT 'Mensajes de WhatsApp incluidos por ciclo',
+    estado          ENUM('borrador','publicada','retirada') NOT NULL DEFAULT 'borrador',
+    onvo_price_id   VARCHAR(80) NULL,
+    creado          DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    publicado       DATETIME NULL,
+    publicado_por   VARCHAR(80) NULL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_saas_pv_codigo (codigo),
+    UNIQUE KEY uq_saas_pv_plan_num (plan_id, numero),
+    CONSTRAINT fk_saas_pv_plan FOREIGN KEY (plan_id) REFERENCES kapps_db.saas_planes (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_plan_version_limites (
+    version_id  INT NOT NULL,
+    clave       VARCHAR(40) NOT NULL,
+    valor       INT NULL COMMENT 'NULL = ilimitado',
+    PRIMARY KEY (version_id, clave),
+    CONSTRAINT fk_saas_pvl_version FOREIGN KEY (version_id) REFERENCES kapps_db.saas_plan_versiones (id) ON DELETE CASCADE
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_paquetes (
+    id      INT NOT NULL AUTO_INCREMENT,
+    codigo  VARCHAR(20) NOT NULL,
+    tipo    ENUM('whatsapp_mensajes') NOT NULL DEFAULT 'whatsapp_mensajes',
+    activo  TINYINT NOT NULL DEFAULT 1,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_saas_paq_codigo (codigo)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_paquete_versiones (
+    id            INT NOT NULL AUTO_INCREMENT,
+    paquete_id    INT NOT NULL,
+    numero        INT NOT NULL,
+    codigo        VARCHAR(30) NOT NULL COMMENT 'p. ej. WA500-v1',
+    descriptor    VARCHAR(255) NOT NULL,
+    mensajes      INT NOT NULL,
+    vigencia_dias INT NOT NULL DEFAULT 30,
+    venta_desde   DATETIME NULL,
+    venta_hasta   DATETIME NULL,
+    estado        ENUM('borrador','publicada','retirada') NOT NULL DEFAULT 'borrador',
+    activo        TINYINT NOT NULL DEFAULT 1,
+    publicado     DATETIME NULL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_saas_pqv_codigo (codigo),
+    UNIQUE KEY uq_saas_pqv_paq_num (paquete_id, numero),
+    CONSTRAINT fk_saas_pqv_paquete FOREIGN KEY (paquete_id) REFERENCES kapps_db.saas_paquetes (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_paquete_precios (
+    id                  INT NOT NULL AUTO_INCREMENT,
+    paquete_version_id  INT NOT NULL,
+    plan_version_id     INT NOT NULL,
+    precio              DECIMAL(12,2) NOT NULL COMMENT 'Colones, IVA incluido',
+    estado              ENUM('borrador','publicada','retirada') NOT NULL DEFAULT 'borrador',
+    creado              DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    publicado           DATETIME NULL,
+    PRIMARY KEY (id),
+    KEY ix_saas_pqp_paq (paquete_version_id, plan_version_id, estado),
+    CONSTRAINT fk_saas_pqp_paquete FOREIGN KEY (paquete_version_id) REFERENCES kapps_db.saas_paquete_versiones (id),
+    CONSTRAINT fk_saas_pqp_plan FOREIGN KEY (plan_version_id) REFERENCES kapps_db.saas_plan_versiones (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_promociones (
+    id                   INT NOT NULL AUTO_INCREMENT,
+    nombre               VARCHAR(80) NOT NULL,
+    aplica               ENUM('plan','paquete') NOT NULL,
+    plan_version_id      INT NOT NULL,
+    paquete_version_id   INT NULL,
+    tipo                 ENUM('porcentaje','monto') NOT NULL,
+    valor                DECIMAL(12,2) NOT NULL,
+    meses                INT NULL COMMENT 'Solo planes: meses con descuento',
+    desde                DATETIME NOT NULL,
+    hasta                DATETIME NOT NULL,
+    estado               ENUM('borrador','publicada','retirada') NOT NULL DEFAULT 'borrador',
+    onvo_price_id_promo  VARCHAR(80) NULL,
+    PRIMARY KEY (id),
+    KEY ix_saas_promo_plan (plan_version_id, estado),
+    CONSTRAINT fk_saas_promo_plan FOREIGN KEY (plan_version_id) REFERENCES kapps_db.saas_plan_versiones (id),
+    CONSTRAINT fk_saas_promo_paq FOREIGN KEY (paquete_version_id) REFERENCES kapps_db.saas_paquete_versiones (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_terminos (
+    id         INT NOT NULL AUTO_INCREMENT,
+    version    VARCHAR(20) NOT NULL COMMENT 'v1, v2...',
+    texto      MEDIUMTEXT NOT NULL,
+    estado     ENUM('borrador','publicada','retirada') NOT NULL DEFAULT 'borrador',
+    publicado  DATETIME NULL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_saas_term_version (version)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_aceptaciones (
+    id              INT NOT NULL AUTO_INCREMENT,
+    kapp_id         INT NOT NULL,
+    account_id      INT NULL,
+    terminos_id     INT NOT NULL,
+    concepto        ENUM('plan','paquete','cambio_plan','prepago') NOT NULL,
+    referencia_id   INT NULL,
+    clausula_texto  TEXT NOT NULL,
+    clausula_hash   CHAR(64) NOT NULL,
+    detalle_precio  JSON NULL,
+    ip              VARCHAR(45) NULL,
+    user_agent      VARCHAR(255) NULL,
+    fecha           DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY ix_saas_acep_kapp (kapp_id, fecha)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_wa_lotes (
+    id          INT NOT NULL AUTO_INCREMENT,
+    kapp_id     INT NOT NULL,
+    origen      ENUM('incluido','paquete','cortesia') NOT NULL,
+    compra_id   INT NULL,
+    mensajes    INT NOT NULL,
+    usados      INT NOT NULL DEFAULT 0,
+    reservados  INT NOT NULL DEFAULT 0,
+    desde       DATETIME NOT NULL,
+    vence       DATETIME NOT NULL,
+    creado      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY ix_saas_walotes_kapp_vence (kapp_id, vence)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_wa_movimientos (
+    id               INT NOT NULL AUTO_INCREMENT,
+    lote_id          INT NOT NULL,
+    kapp_id          INT NOT NULL,
+    notificacion_id  INT NULL,
+    tipo             ENUM('reserva','consumo','liberacion','vencimiento','reembolso','acumulacion') NOT NULL,
+    cantidad         INT NOT NULL,
+    fecha            DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY ix_saas_wamov_lote (lote_id),
+    KEY ix_saas_wamov_kapp (kapp_id, fecha),
+    KEY ix_saas_wamov_notif (notificacion_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_compras_paquete (
+    id                      INT NOT NULL AUTO_INCREMENT,
+    kapp_id                 INT NOT NULL,
+    account_id              INT NULL,
+    paquete_version_id      INT NOT NULL,
+    precio_id               INT NOT NULL,
+    promocion_snapshot      JSON NULL,
+    monto                   DECIMAL(12,2) NOT NULL,
+    iva                     DECIMAL(12,2) NOT NULL DEFAULT 0,
+    estado                  ENUM('pendiente','pagado','rechazado','vencido','reembolsado') NOT NULL DEFAULT 'pendiente',
+    onvo_payment_intent_id  VARCHAR(80) NULL,
+    aceptacion_id           INT NULL,
+    creado                  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    pagado                  DATETIME NULL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_saas_cp_intent (onvo_payment_intent_id),
+    KEY ix_saas_cp_kapp (kapp_id, estado)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_reembolsos (
+    id              INT NOT NULL AUTO_INCREMENT,
+    kapp_id         INT NOT NULL,
+    concepto        VARCHAR(20) NOT NULL COMMENT 'plan | paquete',
+    referencia_id   INT NULL,
+    monto           DECIMAL(12,2) NOT NULL,
+    estado          ENUM('solicitado','aprobado','rechazado','hecho') NOT NULL DEFAULT 'solicitado',
+    motivo          VARCHAR(255) NULL,
+    solicitado      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    resuelto        DATETIME NULL,
+    resuelto_por    VARCHAR(80) NULL,
+    onvo_refund_id  VARCHAR(80) NULL,
+    PRIMARY KEY (id),
+    KEY ix_saas_reemb_kapp (kapp_id, estado)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_alertas_vistas (
+    kapp_id     INT NOT NULL,
+    account_id  INT NOT NULL,
+    clave       VARCHAR(60) NOT NULL,
+    fecha       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (kapp_id, account_id, clave)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+-- ALTER saas_suscripciones: versión contratada, ancla del ciclo, promoción, programación ONVO y bajada pendiente
+SET @sv_col := (SELECT COUNT(*) FROM information_schema.columns
+                 WHERE table_schema = 'kapps_db' AND table_name = 'saas_suscripciones' AND column_name = 'plan_version_id');
+SET @sv_sql := IF(@sv_col = 0,
+    'ALTER TABLE kapps_db.saas_suscripciones
+        ADD COLUMN plan_version_id INT NULL,
+        ADD COLUMN ciclo_ancla DATE NULL,
+        ADD COLUMN promo_snapshot JSON NULL,
+        ADD COLUMN onvo_schedule_id VARCHAR(80) NULL,
+        ADD COLUMN cambio_version_id INT NULL COMMENT ''Versión a la que baja en la próxima renovación''',
+    'SELECT 1');
+PREPARE sv_stmt FROM @sv_sql;
+EXECUTE sv_stmt;
+DEALLOCATE PREPARE sv_stmt;
+
+-- ALTER saas_cobros: concepto, versión y IVA; tipo se amplía conservando 'inicial' y 'renovacion'
+SET @co_col := (SELECT COUNT(*) FROM information_schema.columns
+                 WHERE table_schema = 'kapps_db' AND table_name = 'saas_cobros' AND column_name = 'concepto');
+SET @co_sql := IF(@co_col = 0,
+    'ALTER TABLE kapps_db.saas_cobros
+        ADD COLUMN concepto ENUM(''plan'',''paquete'',''diferencia'',''prepago'',''reembolso'') NOT NULL DEFAULT ''plan'',
+        ADD COLUMN version_codigo VARCHAR(30) NULL,
+        ADD COLUMN iva DECIMAL(12,2) NULL',
+    'SELECT 1');
+PREPARE co_stmt FROM @co_sql;
+EXECUTE co_stmt;
+DEALLOCATE PREPARE co_stmt;
+
+SET @ct_ok := (SELECT COUNT(*) FROM information_schema.columns
+                WHERE table_schema = 'kapps_db' AND table_name = 'saas_cobros' AND column_name = 'tipo'
+                  AND COLUMN_TYPE LIKE '%reembolso%');
+SET @ct_sql := IF(@ct_ok = 0,
+    'ALTER TABLE kapps_db.saas_cobros MODIFY tipo ENUM(''inicial'',''renovacion'',''plan'',''paquete'',''diferencia'',''prepago'',''reembolso'') NOT NULL DEFAULT ''inicial''',
+    'SELECT 1');
+PREPARE ct_stmt FROM @ct_sql;
+EXECUTE ct_stmt;
+DEALLOCATE PREPARE ct_stmt;
+
+-- ALTER saas_pagos_prepago: versión del plan pagada
+SET @pp_col := (SELECT COUNT(*) FROM information_schema.columns
+                 WHERE table_schema = 'kapps_db' AND table_name = 'saas_pagos_prepago' AND column_name = 'plan_version_id');
+SET @pp_sql := IF(@pp_col = 0, 'ALTER TABLE kapps_db.saas_pagos_prepago ADD COLUMN plan_version_id INT NULL', 'SELECT 1');
+PREPARE pp_stmt FROM @pp_sql;
+EXECUTE pp_stmt;
+DEALLOCATE PREPARE pp_stmt;
+
+-- Migración: cada plan existente -> su v1 (precio y onvo_price_id actuales; publicada solo si hay suscripciones)
+INSERT INTO kapps_db.saas_plan_versiones (plan_id, numero, codigo, precio_mensual, wa_incluidos, estado, onvo_price_id, publicado)
+SELECT p.id, 1, CONCAT(UPPER(p.codigo), '-v1'), p.precio_mensual,
+       CASE p.codigo WHEN 'pro' THEN 200 WHEN 'deluxe' THEN 500 ELSE 0 END,
+       IF(EXISTS (SELECT 1 FROM kapps_db.saas_suscripciones s WHERE s.plan_id = p.id), 'publicada', 'borrador'),
+       p.onvo_price_id,
+       IF(EXISTS (SELECT 1 FROM kapps_db.saas_suscripciones s WHERE s.plan_id = p.id), NOW(), NULL)
+FROM kapps_db.saas_planes p
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_plan_versiones v WHERE v.plan_id = p.id AND v.numero = 1);
+
+-- Límites de cada v1: copia de los límites actuales del plan
+INSERT INTO kapps_db.saas_plan_version_limites (version_id, clave, valor)
+SELECT v.id, l.clave, l.valor
+FROM kapps_db.saas_plan_versiones v
+JOIN kapps_db.saas_plan_limites l ON l.plan_id = v.plan_id
+WHERE v.numero = 1
+  AND NOT EXISTS (SELECT 1 FROM kapps_db.saas_plan_version_limites x WHERE x.version_id = v.id AND x.clave = l.clave);
+
+-- Semilla de DELUXE-v1 (3 sucursales, 10 barberos, citas ilimitadas, caja): solo rellena claves que no existan
+INSERT INTO kapps_db.saas_plan_version_limites (version_id, clave, valor)
+SELECT v.id, d.clave, d.valor
+FROM kapps_db.saas_plan_versiones v
+JOIN (
+    SELECT 'sucursales' AS clave, 3 AS valor UNION ALL
+    SELECT 'barberos', 10 UNION ALL
+    SELECT 'citas_dia', NULL UNION ALL
+    SELECT 'caja', 1
+) d
+WHERE v.codigo = 'DELUXE-v1'
+  AND NOT EXISTS (SELECT 1 FROM kapps_db.saas_plan_version_limites x WHERE x.version_id = v.id AND x.clave = d.clave);
+
+-- Cada suscripción existente apunta a la v1 de su plan
+UPDATE kapps_db.saas_suscripciones s
+JOIN kapps_db.saas_plan_versiones v ON v.plan_id = s.plan_id AND v.numero = 1
+SET s.plan_version_id = v.id
+WHERE s.plan_version_id IS NULL;
+
+UPDATE kapps_db.saas_pagos_prepago pp
+JOIN kapps_db.saas_plan_versiones v ON v.plan_id = pp.plan_id AND v.numero = 1
+SET pp.plan_version_id = v.id
+WHERE pp.plan_version_id IS NULL;
+
+-- Semillas: paquetes de WhatsApp (todo borrador, vigencia 30 días)
+INSERT INTO kapps_db.saas_paquetes (codigo, tipo, activo)
+SELECT s.codigo, 'whatsapp_mensajes', 1
+FROM (
+    SELECT 'WA100' AS codigo UNION ALL SELECT 'WA200' UNION ALL SELECT 'WA300' UNION ALL SELECT 'WA400' UNION ALL SELECT 'WA500'
+) s
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_paquetes q WHERE q.codigo = s.codigo);
+
+INSERT INTO kapps_db.saas_paquete_versiones (paquete_id, numero, codigo, descriptor, mensajes, vigencia_dias, estado, activo)
+SELECT q.id, 1, CONCAT(q.codigo, '-v1'), CONCAT(s.mensajes, ' mensajes de WhatsApp'), s.mensajes, 30, 'borrador', 1
+FROM kapps_db.saas_paquetes q
+JOIN (
+    SELECT 'WA100' AS codigo, 100 AS mensajes UNION ALL SELECT 'WA200', 200 UNION ALL SELECT 'WA300', 300
+    UNION ALL SELECT 'WA400', 400 UNION ALL SELECT 'WA500', 500
+) s ON s.codigo = q.codigo
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_paquete_versiones x WHERE x.paquete_id = q.id AND x.numero = 1);
+
+-- Semillas: matriz (Pro y Deluxe compran los 5 paquetes; Free sin filas), en borrador
+INSERT INTO kapps_db.saas_paquete_precios (paquete_version_id, plan_version_id, precio, estado)
+SELECT pq.id, pl.id, pr.precio, 'borrador'
+FROM kapps_db.saas_paquete_versiones pq
+JOIN (
+    SELECT 'WA100-v1' AS codigo, 1200 AS precio UNION ALL SELECT 'WA200-v1', 2000 UNION ALL SELECT 'WA300-v1', 2800
+    UNION ALL SELECT 'WA400-v1', 3500 UNION ALL SELECT 'WA500-v1', 4200
+) pr ON pr.codigo = pq.codigo
+JOIN kapps_db.saas_plan_versiones pl ON pl.codigo IN ('PRO-v1', 'DELUXE-v1')
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_paquete_precios x
+                   WHERE x.paquete_version_id = pq.id AND x.plan_version_id = pl.id);
+
+-- Términos y condiciones v1 (borrador, texto base)
+INSERT INTO kapps_db.saas_terminos (version, texto, estado)
+SELECT 'v1',
+       'Términos y condiciones del servicio. Los precios se expresan en colones con el IVA incluido. Los paquetes de mensajes de WhatsApp vencen a los 30 días de la compra; los mensajes no usados se pierden al vencer, salvo que se compre otro paquete antes del vencimiento. El cliente puede retractarse dentro de 8 días naturales desde cada contratación nueva; en un paquete se reembolsa la proporción de mensajes no utilizados y en un plan el pago completo. Las renovaciones no tienen retracto. Reclamos y consultas: por el canal de contacto indicado en la pantalla de compra.',
+       'borrador'
+FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_terminos WHERE version = 'v1');
+
+INSERT INTO kapps_db.saas_parametros (clave, valor)
+SELECT 'iva_porcentaje', '13' FROM DUAL
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_parametros WHERE clave = 'iva_porcentaje');
