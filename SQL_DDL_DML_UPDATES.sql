@@ -1933,3 +1933,13 @@ SET @wm_sql := IF(@wm_tipo = 0,
 PREPARE wm_stmt FROM @wm_sql;
 EXECUTE wm_stmt;
 DEALLOCATE PREPARE wm_stmt;
+
+-- Retracto de un paquete: la acumulación guarda el vencimiento anterior del lote y el lote nuevo que lo extendió, para poder deshacerla
+SET @wp_col := (SELECT COUNT(*) FROM information_schema.columns
+                 WHERE table_schema = 'kapps_db' AND table_name = 'saas_wa_movimientos' AND column_name = 'vence_previo');
+SET @wp_sql := IF(@wp_col = 0,
+    'ALTER TABLE kapps_db.saas_wa_movimientos ADD COLUMN vence_previo DATETIME NULL COMMENT ''Vencimiento del lote antes de una acumulación (UTC)'', ADD COLUMN lote_origen_id INT NULL COMMENT ''Lote nuevo cuya compra causó la acumulación''',
+    'SELECT 1');
+PREPARE wp_stmt FROM @wp_sql;
+EXECUTE wp_stmt;
+DEALLOCATE PREPARE wp_stmt;
