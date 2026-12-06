@@ -1943,3 +1943,13 @@ SET @wp_sql := IF(@wp_col = 0,
 PREPARE wp_stmt FROM @wp_sql;
 EXECUTE wp_stmt;
 DEALLOCATE PREPARE wp_stmt;
+
+-- Reembolsos: historial de los ids de reembolso que ONVO reportó fallidos y marca de «resultado incierto» (timeout o 5xx al crearlo; se reintenta con la misma llave)
+SET @ri_col := (SELECT COUNT(*) FROM information_schema.columns
+                 WHERE table_schema = 'kapps_db' AND table_name = 'saas_reembolsos' AND column_name = 'onvo_incierto');
+SET @ri_sql := IF(@ri_col = 0,
+    'ALTER TABLE kapps_db.saas_reembolsos ADD COLUMN onvo_refunds_fallidos VARCHAR(255) NULL COMMENT ''Ids de reembolsos de ONVO que fallaron, separados por coma'', ADD COLUMN onvo_incierto TINYINT NOT NULL DEFAULT 0 COMMENT ''1 = no se sabe si ONVO creó el reembolso (reintentar con la misma llave)''',
+    'SELECT 1');
+PREPARE ri_stmt FROM @ri_sql;
+EXECUTE ri_stmt;
+DEALLOCATE PREPARE ri_stmt;
