@@ -1903,3 +1903,33 @@ CREATE TABLE IF NOT EXISTS kapps_db.saas_cambios_plan (
     UNIQUE KEY uq_saas_cp_plan_intent (onvo_payment_intent_id),
     KEY ix_saas_cambios_kapp (kapp_id, estado)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+-- Retracto y reembolsos: quién lo pidió, su razón, el lote y los mensajes congelados (paquetes), el código de versión y la fecha del pago
+-- (para contar el plazo); una sola solicitud por pago (concepto + referencia); y los movimientos que congelan y descongelan mensajes.
+SET @rb_col := (SELECT COUNT(*) FROM information_schema.columns
+                 WHERE table_schema = 'kapps_db' AND table_name = 'saas_reembolsos' AND column_name = 'cuenta_id');
+SET @rb_sql := IF(@rb_col = 0,
+    'ALTER TABLE kapps_db.saas_reembolsos ADD COLUMN cuenta_id INT NULL COMMENT ''Cuenta que pidió el retracto'', ADD COLUMN razon VARCHAR(255) NULL COMMENT ''Razón escrita por quien pide el retracto'', ADD COLUMN lote_id INT NULL COMMENT ''Lote del paquete con mensajes congelados'', ADD COLUMN mensajes INT NULL COMMENT ''Mensajes congelados (paquete)'', ADD COLUMN version_codigo VARCHAR(30) NULL, ADD COLUMN pagado DATETIME NULL COMMENT ''Fecha del pago original (hora de Costa Rica)''',
+    'SELECT 1');
+PREPARE rb_stmt FROM @rb_sql;
+EXECUTE rb_stmt;
+DEALLOCATE PREPARE rb_stmt;
+
+SET @rbu_idx := (SELECT COUNT(*) FROM information_schema.statistics
+                  WHERE table_schema = 'kapps_db' AND table_name = 'saas_reembolsos' AND index_name = 'uq_saas_reemb_ref');
+SET @rbu_sql := IF(@rbu_idx = 0,
+    'ALTER TABLE kapps_db.saas_reembolsos ADD UNIQUE KEY uq_saas_reemb_ref (concepto, referencia_id)',
+    'SELECT 1');
+PREPARE rbu_stmt FROM @rbu_sql;
+EXECUTE rbu_stmt;
+DEALLOCATE PREPARE rbu_stmt;
+
+SET @wm_tipo := (SELECT COUNT(*) FROM information_schema.columns
+                  WHERE table_schema = 'kapps_db' AND table_name = 'saas_wa_movimientos' AND column_name = 'tipo'
+                    AND column_type LIKE '%congelacion%');
+SET @wm_sql := IF(@wm_tipo = 0,
+    'ALTER TABLE kapps_db.saas_wa_movimientos MODIFY COLUMN tipo ENUM(''reserva'',''consumo'',''liberacion'',''vencimiento'',''reembolso'',''acumulacion'',''congelacion'',''descongelacion'') NOT NULL',
+    'SELECT 1');
+PREPARE wm_stmt FROM @wm_sql;
+EXECUTE wm_stmt;
+DEALLOCATE PREPARE wm_stmt;
