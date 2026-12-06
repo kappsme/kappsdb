@@ -1858,3 +1858,13 @@ WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_terminos WHERE version = 'v1');
 INSERT INTO kapps_db.saas_parametros (clave, valor)
 SELECT 'iva_porcentaje', '13' FROM DUAL
 WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_parametros WHERE clave = 'iva_porcentaje');
+
+-- saas_wa_lotes.plan_version_id: versión de plan de la que sale un lote 'incluido' (compra_id queda para los lotes de paquete)
+SET @wv_col := (SELECT COUNT(*) FROM information_schema.columns
+                 WHERE table_schema = 'kapps_db' AND table_name = 'saas_wa_lotes' AND column_name = 'plan_version_id');
+SET @wv_sql := IF(@wv_col = 0,
+    'ALTER TABLE kapps_db.saas_wa_lotes ADD COLUMN plan_version_id INT NULL COMMENT ''Versión de plan de un lote incluido''',
+    'SELECT 1');
+PREPARE wv_stmt FROM @wv_sql;
+EXECUTE wv_stmt;
+DEALLOCATE PREPARE wv_stmt;
