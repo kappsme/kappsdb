@@ -1970,3 +1970,15 @@ SET @ri_sql := IF(@ri_col = 0,
 PREPARE ri_stmt FROM @ri_sql;
 EXECUTE ri_stmt;
 DEALLOCATE PREPARE ri_stmt;
+
+
+-- Correo de la plataforma (Admin > Planes SaaS > Correo). La configuración vive en saas_parametros (claves correo_*; la contraseña cifrada con CONFIG_LLAVE).
+-- Esta bitácora guarda quién y cuándo cambió qué campos; nunca los valores.
+CREATE TABLE IF NOT EXISTS kapps_db.saas_correo_auditoria (
+    id      INT NOT NULL AUTO_INCREMENT,
+    fecha   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    actor   VARCHAR(80) NOT NULL,
+    campos  VARCHAR(255) NOT NULL,
+    PRIMARY KEY (id),
+    KEY ix_saas_correo_aud_fecha (fecha)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
