@@ -1953,3 +1953,20 @@ SET @ri_sql := IF(@ri_col = 0,
 PREPARE ri_stmt FROM @ri_sql;
 EXECUTE ri_stmt;
 DEALLOCATE PREPARE ri_stmt;
+
+-- Reembolsos: contador propio de intentos fallidos (sufijo de la llave de idempotencia) y lista de ids fallidos sin tope de largo (TEXT)
+SET @ri_col := (SELECT COUNT(*) FROM information_schema.columns
+                 WHERE table_schema = 'kapps_db' AND table_name = 'saas_reembolsos' AND column_name = 'onvo_intentos');
+SET @ri_sql := IF(@ri_col = 0,
+    'ALTER TABLE kapps_db.saas_reembolsos ADD COLUMN onvo_intentos INT NOT NULL DEFAULT 0 COMMENT ''Intentos de reembolso que ONVO reportó fallidos (sufijo de la llave)'', MODIFY COLUMN onvo_refunds_fallidos TEXT NULL COMMENT ''Ids de reembolsos de ONVO que fallaron, separados por coma''',
+    'SELECT 1');
+PREPARE ri_stmt FROM @ri_sql;
+EXECUTE ri_stmt;
+DEALLOCATE PREPARE ri_stmt;
+
+SET @ri_sql := IF(@ri_col = 0,
+    'UPDATE kapps_db.saas_reembolsos SET onvo_intentos = LENGTH(onvo_refunds_fallidos) - LENGTH(REPLACE(onvo_refunds_fallidos, '','', '''')) + 1 WHERE onvo_refunds_fallidos IS NOT NULL AND onvo_refunds_fallidos <> ''''',
+    'SELECT 1');
+PREPARE ri_stmt FROM @ri_sql;
+EXECUTE ri_stmt;
+DEALLOCATE PREPARE ri_stmt;
