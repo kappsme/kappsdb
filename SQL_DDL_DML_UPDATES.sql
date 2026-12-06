@@ -1868,3 +1868,38 @@ SET @wv_sql := IF(@wv_col = 0,
 PREPARE wv_stmt FROM @wv_sql;
 EXECUTE wv_stmt;
 DEALLOCATE PREPARE wv_stmt;
+
+-- Cambio de plan (opción B): bajada programada para el siguiente periodo (cambio_version_id sigue siendo «la versión que se contrata
+-- mientras está en pendiente_pago») y registro de cada subida/bajada con su pago pendiente, aceptación y programación ONVO por reintentar
+SET @bv_col := (SELECT COUNT(*) FROM information_schema.columns
+                 WHERE table_schema = 'kapps_db' AND table_name = 'saas_suscripciones' AND column_name = 'bajada_version_id');
+SET @bv_sql := IF(@bv_col = 0,
+    'ALTER TABLE kapps_db.saas_suscripciones ADD COLUMN bajada_version_id INT NULL COMMENT ''Versión a la que baja al iniciar el siguiente periodo''',
+    'SELECT 1');
+PREPARE bv_stmt FROM @bv_sql;
+EXECUTE bv_stmt;
+DEALLOCATE PREPARE bv_stmt;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_cambios_plan (
+    id                      INT NOT NULL AUTO_INCREMENT,
+    kapp_id                 INT NOT NULL,
+    account_id              INT NULL,
+    tipo                    ENUM('subida','bajada') NOT NULL,
+    desde_version_id        INT NOT NULL,
+    a_version_id            INT NOT NULL,
+    monto                   DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT 'Diferencia proporcional con IVA incluido (subida)',
+    iva                     DECIMAL(12,2) NOT NULL DEFAULT 0,
+    moneda                  CHAR(3) NOT NULL DEFAULT 'CRC',
+    dias_restantes          INT NULL,
+    dias_periodo            INT NULL,
+    periodo_fin             DATETIME NULL COMMENT 'Fin del periodo cuando se pidió el cambio',
+    estado                  ENUM('pendiente','aplicado','rechazado','vencido','programado','anulado') NOT NULL,
+    onvo_payment_intent_id  VARCHAR(80) NULL,
+    aceptacion_id           INT NULL,
+    onvo_programar          TINYINT NOT NULL DEFAULT 0 COMMENT '1 = falta programar el precio nuevo en ONVO (la tarea diaria lo reintenta)',
+    creado                  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    resuelto                DATETIME NULL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_saas_cp_plan_intent (onvo_payment_intent_id),
+    KEY ix_saas_cambios_kapp (kapp_id, estado)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
