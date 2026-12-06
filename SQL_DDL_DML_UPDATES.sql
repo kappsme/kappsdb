@@ -1982,3 +1982,39 @@ CREATE TABLE IF NOT EXISTS kapps_db.saas_correo_auditoria (
     PRIMARY KEY (id),
     KEY ix_saas_correo_aud_fecha (fecha)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+-- Tarea diaria del SaaS: avisos por correo de una sola vez, y marcas de último intento para que lo que no avanza no ocupe siempre el frente de la cola.
+-- saas_avisos_enviados: llave única (kapp, clave); quien inserta primero (rowcount 1) es quien envía el correo.
+CREATE TABLE IF NOT EXISTS kapps_db.saas_avisos_enviados (
+    kapp_id  INT NOT NULL,
+    clave    VARCHAR(80) NOT NULL COMMENT 'p. ej. por_vencer:20261220, wa100:i12:p0, renovacion:20261220',
+    fecha    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (kapp_id, clave)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+SET @td_col := (SELECT COUNT(*) FROM information_schema.columns
+                 WHERE table_schema = 'kapps_db' AND table_name = 'saas_cambios_plan' AND column_name = 'intento_programar');
+SET @td_sql := IF(@td_col = 0,
+    'ALTER TABLE kapps_db.saas_cambios_plan ADD COLUMN intento_programar DATETIME NULL COMMENT ''Último reintento de programar el precio en ONVO'', ADD COLUMN revisado DATETIME NULL COMMENT ''Última revisión del pago pendiente en ONVO (tarea diaria)''',
+    'SELECT 1');
+PREPARE td_stmt FROM @td_sql;
+EXECUTE td_stmt;
+DEALLOCATE PREPARE td_stmt;
+
+SET @td_col := (SELECT COUNT(*) FROM information_schema.columns
+                 WHERE table_schema = 'kapps_db' AND table_name = 'saas_compras_paquete' AND column_name = 'revisado');
+SET @td_sql := IF(@td_col = 0,
+    'ALTER TABLE kapps_db.saas_compras_paquete ADD COLUMN revisado DATETIME NULL COMMENT ''Última revisión del pago pendiente en ONVO (tarea diaria)''',
+    'SELECT 1');
+PREPARE td_stmt FROM @td_sql;
+EXECUTE td_stmt;
+DEALLOCATE PREPARE td_stmt;
+
+SET @td_col := (SELECT COUNT(*) FROM information_schema.columns
+                 WHERE table_schema = 'kapps_db' AND table_name = 'saas_suscripciones' AND column_name = 'intento_programar');
+SET @td_sql := IF(@td_col = 0,
+    'ALTER TABLE kapps_db.saas_suscripciones ADD COLUMN intento_programar DATETIME NULL COMMENT ''Último reintento de programar la promoción en ONVO''',
+    'SELECT 1');
+PREPARE td_stmt FROM @td_sql;
+EXECUTE td_stmt;
+DEALLOCATE PREPARE td_stmt;
