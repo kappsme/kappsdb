@@ -2047,3 +2047,156 @@ SET @td6_sql := IF(@td6_col = 0,
 PREPARE td6_stmt FROM @td6_sql;
 EXECUTE td6_stmt;
 DEALLOCATE PREPARE td6_stmt;
+
+
+-- ---------------------------------------------------------------------
+-- 2026-12-27  SaaS: Planes y Paquetes. Todo límite o función de un plan pasa a ser un paquete (módulo o masivo) y cada
+--   versión de plan lista los paquetes que incluye. Solo AGREGA columnas y tablas: el código actual sigue funcionando.
+--   Incluye saas_paquetes.destino y saas_plan_versiones.paquete_version_id, que el código ya usa y no tenían SQL.
+--   Todo lo sembrado nace 'borrador'. Idempotente. Spec: tx/docs/superpowers/specs/2026-12-27-planes-paquetes-design.md
+-- ---------------------------------------------------------------------
+SET @pp1 := (SELECT COUNT(*) FROM information_schema.columns
+              WHERE table_schema='kapps_db' AND table_name='saas_paquetes' AND column_name='destino');
+SET @pp1_sql := IF(@pp1=0, 'ALTER TABLE kapps_db.saas_paquetes ADD COLUMN destino ENUM(''cliente'',''plan'') NOT NULL DEFAULT ''cliente''', 'SELECT 1');
+PREPARE s FROM @pp1_sql; EXECUTE s; DEALLOCATE PREPARE s;
+
+SET @pp2 := (SELECT COUNT(*) FROM information_schema.columns
+              WHERE table_schema='kapps_db' AND table_name='saas_paquetes' AND column_name='clase');
+SET @pp2_sql := IF(@pp2=0, 'ALTER TABLE kapps_db.saas_paquetes
+      MODIFY tipo ENUM(''whatsapp_mensajes'',''citas_dia'',''caja'',''email'',''sucursal'',''barbero'',''usuario'') NOT NULL DEFAULT ''whatsapp_mensajes'',
+      ADD COLUMN nombre VARCHAR(60) NULL,
+      ADD COLUMN clase ENUM(''modulo'',''masivo'') NOT NULL DEFAULT ''masivo'',
+      ADD COLUMN agregable TINYINT NOT NULL DEFAULT 1 COMMENT ''1 = se puede incluir u ofrecer en un plan''', 'SELECT 1');
+PREPARE s FROM @pp2_sql; EXECUTE s; DEALLOCATE PREPARE s;
+
+SET @pp3 := (SELECT COUNT(*) FROM information_schema.columns
+              WHERE table_schema='kapps_db' AND table_name='saas_paquete_versiones' AND column_name='precio_base');
+SET @pp3_sql := IF(@pp3=0, 'ALTER TABLE kapps_db.saas_paquete_versiones
+      ADD COLUMN precio_base DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT ''Referencia; se cobra el de la matriz (saas_paquete_precios)'',
+      ADD COLUMN cantidad INT NOT NULL DEFAULT 1 COMMENT ''Unidades que da una unidad del paquete''', 'SELECT 1');
+PREPARE s FROM @pp3_sql; EXECUTE s; DEALLOCATE PREPARE s;
+SET @pp3b_sql := IF(@pp3=0, 'UPDATE kapps_db.saas_paquete_versiones SET cantidad=mensajes WHERE mensajes>0', 'SELECT 1');
+PREPARE s FROM @pp3b_sql; EXECUTE s; DEALLOCATE PREPARE s;
+
+SET @pp4 := (SELECT COUNT(*) FROM information_schema.columns
+              WHERE table_schema='kapps_db' AND table_name='saas_plan_versiones' AND column_name='paquete_version_id');
+SET @pp4_sql := IF(@pp4=0, 'ALTER TABLE kapps_db.saas_plan_versiones ADD COLUMN paquete_version_id INT NULL COMMENT ''Paquete de WhatsApp incluido''', 'SELECT 1');
+PREPARE s FROM @pp4_sql; EXECUTE s; DEALLOCATE PREPARE s;
+
+SET @pp5 := (SELECT COUNT(*) FROM information_schema.columns
+              WHERE table_schema='kapps_db' AND table_name='saas_plan_versiones' AND column_name='vigencia_meses');
+SET @pp5_sql := IF(@pp5=0, 'ALTER TABLE kapps_db.saas_plan_versiones ADD COLUMN vigencia_meses TINYINT NOT NULL DEFAULT 1 COMMENT ''Duración de cada periodo pagado''', 'SELECT 1');
+PREPARE s FROM @pp5_sql; EXECUTE s; DEALLOCATE PREPARE s;
+
+CREATE TABLE IF NOT EXISTS kapps_db.saas_plan_version_paquetes (
+    version_id          INT NOT NULL,
+    paquete_version_id  INT NOT NULL,
+    cantidad            INT NULL DEFAULT 1 COMMENT 'Unidades del paquete incluidas; NULL = ilimitado',
+    PRIMARY KEY (version_id, paquete_version_id),
+    CONSTRAINT fk_saas_pvp_version FOREIGN KEY (version_id) REFERENCES kapps_db.saas_plan_versiones (id) ON DELETE CASCADE,
+    CONSTRAINT fk_saas_pvp_paquete FOREIGN KEY (paquete_version_id) REFERENCES kapps_db.saas_paquete_versiones (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+-- Módulos y cupos adicionales que una KAPP paga cada periodo (los WhatsApp extra siguen en saas_compras_paquete)
+CREATE TABLE IF NOT EXISTS kapps_db.saas_suscripcion_paquetes (
+    id                  INT NOT NULL AUTO_INCREMENT,
+    suscripcion_id      INT NOT NULL,
+    paquete_version_id  INT NOT NULL,
+    cantidad            INT NOT NULL DEFAULT 1,
+    precio              DECIMAL(12,2) NOT NULL DEFAULT 0 COMMENT 'Precio unitario pactado, IVA incluido',
+    origen              ENUM('admin','onvo') NOT NULL DEFAULT 'admin',
+    creado              DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    fin                 DATETIME NULL COMMENT 'NULL = vigente',
+    PRIMARY KEY (id),
+    KEY ix_saas_sp_susc (suscripcion_id, fin),
+    CONSTRAINT fk_saas_sp_susc FOREIGN KEY (suscripcion_id) REFERENCES kapps_db.saas_suscripciones (id) ON DELETE CASCADE,
+    CONSTRAINT fk_saas_sp_paquete FOREIGN KEY (paquete_version_id) REFERENCES kapps_db.saas_paquete_versiones (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+UPDATE kapps_db.saas_paquetes SET nombre=CONCAT('WhatsApp ', SUBSTRING(codigo,3)) WHERE nombre IS NULL AND tipo='whatsapp_mensajes' AND codigo LIKE 'WA%';
+
+-- Semillas: un paquete por función (destino 'plan' y versión en borrador: no salen a la venta hasta publicarlos)
+INSERT INTO kapps_db.saas_paquetes (codigo, nombre, tipo, clase, destino, activo)
+SELECT s.codigo, s.nombre, s.tipo, s.clase, 'plan', 1
+FROM (
+    SELECT 'SUCURSAL' AS codigo, 'Sucursal' AS nombre, 'sucursal' AS tipo, 'modulo' AS clase UNION ALL
+    SELECT 'BARBERO', 'Barbero', 'barbero', 'modulo' UNION ALL
+    SELECT 'USUARIO', 'Usuario', 'usuario', 'modulo' UNION ALL
+    SELECT 'CAJA', 'Caja', 'caja', 'modulo' UNION ALL
+    SELECT 'EMAIL', 'Correo', 'email', 'modulo' UNION ALL
+    SELECT 'CITAS', 'Citas diarias', 'citas_dia', 'masivo'
+) s
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_paquetes q WHERE q.codigo=s.codigo);
+
+-- WhatsApp incluido en los planes que hoy dan mensajes sin un paquete asignado
+INSERT INTO kapps_db.saas_paquetes (codigo, nombre, tipo, clase, destino, activo)
+SELECT DISTINCT CONCAT('WAINC', v.wa_incluidos), CONCAT('WhatsApp ', v.wa_incluidos, ' incluidos'), 'whatsapp_mensajes', 'masivo', 'plan', 1
+FROM kapps_db.saas_plan_versiones v
+WHERE v.wa_incluidos>0 AND v.paquete_version_id IS NULL
+  AND NOT EXISTS (SELECT 1 FROM kapps_db.saas_paquetes q WHERE q.codigo=CONCAT('WAINC', v.wa_incluidos));
+
+INSERT INTO kapps_db.saas_paquete_versiones (paquete_id, numero, codigo, descriptor, mensajes, cantidad, vigencia_dias, estado, activo)
+SELECT q.id, 1, CONCAT(q.codigo,'-v1'), q.nombre,
+       IF(q.codigo LIKE 'WAINC%', CAST(SUBSTRING(q.codigo,6) AS UNSIGNED), 0),
+       IF(q.codigo LIKE 'WAINC%', CAST(SUBSTRING(q.codigo,6) AS UNSIGNED), 1), 30, 'borrador', 1
+FROM kapps_db.saas_paquetes q
+WHERE (q.codigo IN ('SUCURSAL','BARBERO','USUARIO','CAJA','EMAIL','CITAS') OR q.codigo LIKE 'WAINC%')
+  AND NOT EXISTS (SELECT 1 FROM kapps_db.saas_paquete_versiones x WHERE x.paquete_id=q.id);
+
+-- Composición de cada versión de plan, a partir de sus límites (solo versiones que aún no tienen composición)
+CREATE TEMPORARY TABLE tmp_saas_sin_paquetes AS
+SELECT v.id FROM kapps_db.saas_plan_versiones v
+WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_plan_version_paquetes c WHERE c.version_id=v.id);
+
+INSERT INTO kapps_db.saas_plan_version_paquetes (version_id, paquete_version_id, cantidad)
+SELECT l.version_id, pv.id, IF(q.clase='modulo' AND q.tipo IN ('caja','email'), 1, l.valor)
+FROM tmp_saas_sin_paquetes t
+JOIN kapps_db.saas_plan_version_limites l ON l.version_id=t.id
+JOIN kapps_db.saas_paquetes q ON q.codigo = CASE l.clave WHEN 'sucursales' THEN 'SUCURSAL' WHEN 'barberos' THEN 'BARBERO'
+        WHEN 'usuarios' THEN 'USUARIO' WHEN 'caja' THEN 'CAJA' WHEN 'correo' THEN 'EMAIL' WHEN 'citas_dia' THEN 'CITAS' END
+JOIN kapps_db.saas_paquete_versiones pv ON pv.paquete_id=q.id AND pv.numero=1
+WHERE l.valor IS NULL OR l.valor>0;
+
+INSERT INTO kapps_db.saas_plan_version_paquetes (version_id, paquete_version_id, cantidad)
+SELECT v.id, pv.id, 1
+FROM tmp_saas_sin_paquetes t
+JOIN kapps_db.saas_plan_versiones v ON v.id=t.id AND v.wa_incluidos>0
+JOIN kapps_db.saas_paquete_versiones pv ON pv.id = COALESCE(v.paquete_version_id,
+     (SELECT x.id FROM kapps_db.saas_paquete_versiones x WHERE x.codigo=CONCAT('WAINC', v.wa_incluidos, '-v1')));
+
+DROP TEMPORARY TABLE tmp_saas_sin_paquetes;
+
+-- Ya no hay acumulación: cada paquete dura lo suyo (solo se corrige el borrador de los términos)
+UPDATE kapps_db.saas_terminos SET texto=REPLACE(texto, ', salvo que se compre otro paquete antes del vencimiento', ' o al agotarse') WHERE estado='borrador';
+
+-- ---------------------------------------------------------------------
+-- 2026-12-27  SaaS: compra de adicionales («Agregar a su plan»). Idempotente.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS kapps_db.saas_compras_extra (
+    id                      INT NOT NULL AUTO_INCREMENT,
+    kapp_id                 INT NOT NULL,
+    account_id              INT NULL,
+    paquete_version_id      INT NOT NULL,
+    plan_version_id         INT NOT NULL,
+    precio                  DECIMAL(12,2) NOT NULL COMMENT 'Precio completo pactado, IVA incluido',
+    monto                   DECIMAL(12,2) NOT NULL COMMENT 'Lo que se paga hoy, IVA incluido',
+    iva                     DECIMAL(12,2) NOT NULL DEFAULT 0,
+    estado                  ENUM('pendiente','pagado','rechazado','vencido') NOT NULL DEFAULT 'pendiente',
+    onvo_payment_intent_id  VARCHAR(80) NULL,
+    onvo_programar          TINYINT NOT NULL DEFAULT 0 COMMENT '1 = falta programar en ONVO el total de la renovación',
+    suscripcion_paquete_id  INT NULL,
+    aceptacion_id           INT NOT NULL,
+    creado                  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    pagado                  DATETIME NULL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_saas_ce_intent (onvo_payment_intent_id),
+    KEY ix_saas_ce_kapp (kapp_id, estado)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+SET @ce_ok := (SELECT COUNT(*) FROM information_schema.columns
+                WHERE table_schema = 'kapps_db' AND table_name = 'saas_aceptaciones' AND column_name = 'concepto' AND COLUMN_TYPE LIKE '%extra%');
+SET @ce_sql := IF(@ce_ok = 0,
+    'ALTER TABLE kapps_db.saas_aceptaciones MODIFY concepto ENUM(''plan'',''paquete'',''cambio_plan'',''prepago'',''extra'') NOT NULL', 'SELECT 1');
+PREPARE ce_stmt FROM @ce_sql;
+EXECUTE ce_stmt;
+DEALLOCATE PREPARE ce_stmt;
