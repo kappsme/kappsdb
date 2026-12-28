@@ -2121,7 +2121,6 @@ SELECT s.codigo, s.nombre, s.tipo, s.clase, 'plan', 1
 FROM (
     SELECT 'SUCURSAL' AS codigo, 'Sucursal' AS nombre, 'sucursal' AS tipo, 'modulo' AS clase UNION ALL
     SELECT 'BARBERO', 'Barbero', 'barbero', 'modulo' UNION ALL
-    SELECT 'USUARIO', 'Usuario', 'usuario', 'modulo' UNION ALL
     SELECT 'CAJA', 'Caja', 'caja', 'modulo' UNION ALL
     SELECT 'EMAIL', 'Correo', 'email', 'modulo' UNION ALL
     SELECT 'CITAS', 'Citas diarias', 'citas_dia', 'masivo'
@@ -2140,31 +2139,10 @@ SELECT q.id, 1, CONCAT(q.codigo,'-v1'), q.nombre,
        IF(q.codigo LIKE 'WAINC%', CAST(SUBSTRING(q.codigo,6) AS UNSIGNED), 0),
        IF(q.codigo LIKE 'WAINC%', CAST(SUBSTRING(q.codigo,6) AS UNSIGNED), 1), 30, 'borrador', 1
 FROM kapps_db.saas_paquetes q
-WHERE (q.codigo IN ('SUCURSAL','BARBERO','USUARIO','CAJA','EMAIL','CITAS') OR q.codigo LIKE 'WAINC%')
+WHERE (q.codigo IN ('SUCURSAL','BARBERO','CAJA','EMAIL','CITAS') OR q.codigo LIKE 'WAINC%')
   AND NOT EXISTS (SELECT 1 FROM kapps_db.saas_paquete_versiones x WHERE x.paquete_id=q.id);
 
--- Composición de cada versión de plan, a partir de sus límites (solo versiones que aún no tienen composición)
-CREATE TEMPORARY TABLE tmp_saas_sin_paquetes AS
-SELECT v.id FROM kapps_db.saas_plan_versiones v
-WHERE NOT EXISTS (SELECT 1 FROM kapps_db.saas_plan_version_paquetes c WHERE c.version_id=v.id);
-
-INSERT INTO kapps_db.saas_plan_version_paquetes (version_id, paquete_version_id, cantidad)
-SELECT l.version_id, pv.id, IF(q.clase='modulo' AND q.tipo IN ('caja','email'), 1, l.valor)
-FROM tmp_saas_sin_paquetes t
-JOIN kapps_db.saas_plan_version_limites l ON l.version_id=t.id
-JOIN kapps_db.saas_paquetes q ON q.codigo = CASE l.clave WHEN 'sucursales' THEN 'SUCURSAL' WHEN 'barberos' THEN 'BARBERO'
-        WHEN 'usuarios' THEN 'USUARIO' WHEN 'caja' THEN 'CAJA' WHEN 'correo' THEN 'EMAIL' WHEN 'citas_dia' THEN 'CITAS' END
-JOIN kapps_db.saas_paquete_versiones pv ON pv.paquete_id=q.id AND pv.numero=1
-WHERE l.valor IS NULL OR l.valor>0;
-
-INSERT INTO kapps_db.saas_plan_version_paquetes (version_id, paquete_version_id, cantidad)
-SELECT v.id, pv.id, 1
-FROM tmp_saas_sin_paquetes t
-JOIN kapps_db.saas_plan_versiones v ON v.id=t.id AND v.wa_incluidos>0
-JOIN kapps_db.saas_paquete_versiones pv ON pv.id = COALESCE(v.paquete_version_id,
-     (SELECT x.id FROM kapps_db.saas_paquete_versiones x WHERE x.codigo=CONCAT('WAINC', v.wa_incluidos, '-v1')));
-
-DROP TEMPORARY TABLE tmp_saas_sin_paquetes;
+-- Los planes nacen sin paquetes: su composición se arma en Admin (ver el bloque 2026-12-28).
 
 -- Ya no hay acumulación: cada paquete dura lo suyo (solo se corrige el borrador de los términos)
 UPDATE kapps_db.saas_terminos SET texto=REPLACE(texto, ', salvo que se compre otro paquete antes del vencimiento', ' o al agotarse') WHERE estado='borrador';
@@ -2200,3 +2178,32 @@ SET @ce_sql := IF(@ce_ok = 0,
 PREPARE ce_stmt FROM @ce_sql;
 EXECUTE ce_stmt;
 DEALLOCATE PREPARE ce_stmt;
+
+-- ---------------------------------------------------------------------
+-- 2026-12-28  SaaS: editor de planes. Idempotente.
+--   nombre_recurso: cómo se le llama a lo que da un paquete de barbero (p. ej. Estilista).
+--   orden: orden en que se agregó cada paquete al plan.
+--   El paquete «Usuario» desaparece (los usuarios salen de los barberos + el dueño); solo se borra si sigue en borrador y sin uso.
+-- ---------------------------------------------------------------------
+SET @ed1 := (SELECT COUNT(*) FROM information_schema.columns
+              WHERE table_schema='kapps_db' AND table_name='saas_paquete_versiones' AND column_name='nombre_recurso');
+SET @ed1_sql := IF(@ed1=0, 'ALTER TABLE kapps_db.saas_paquete_versiones ADD COLUMN nombre_recurso VARCHAR(30) NULL', 'SELECT 1');
+PREPARE s FROM @ed1_sql; EXECUTE s; DEALLOCATE PREPARE s;
+
+SET @ed2 := (SELECT COUNT(*) FROM information_schema.columns
+              WHERE table_schema='kapps_db' AND table_name='saas_plan_version_paquetes' AND column_name='orden');
+SET @ed2_sql := IF(@ed2=0, 'ALTER TABLE kapps_db.saas_plan_version_paquetes ADD COLUMN orden SMALLINT NOT NULL DEFAULT 0', 'SELECT 1');
+PREPARE s FROM @ed2_sql; EXECUTE s; DEALLOCATE PREPARE s;
+
+CREATE TEMPORARY TABLE tmp_saas_usuario AS
+SELECT v.id, v.paquete_id FROM kapps_db.saas_paquete_versiones v
+JOIN kapps_db.saas_paquetes p ON p.id=v.paquete_id
+WHERE p.tipo='usuario'
+  AND NOT EXISTS (SELECT 1 FROM kapps_db.saas_paquete_versiones x WHERE x.paquete_id=p.id AND x.estado<>'borrador')
+  AND NOT EXISTS (SELECT 1 FROM kapps_db.saas_suscripcion_paquetes sp
+                    JOIN kapps_db.saas_paquete_versiones y ON y.id=sp.paquete_version_id WHERE y.paquete_id=p.id);
+DELETE FROM kapps_db.saas_plan_version_paquetes WHERE paquete_version_id IN (SELECT id FROM tmp_saas_usuario);
+DELETE FROM kapps_db.saas_paquete_precios WHERE paquete_version_id IN (SELECT id FROM tmp_saas_usuario);
+DELETE FROM kapps_db.saas_paquete_versiones WHERE id IN (SELECT id FROM tmp_saas_usuario);
+DELETE FROM kapps_db.saas_paquetes WHERE tipo='usuario' AND id IN (SELECT paquete_id FROM tmp_saas_usuario);
+DROP TEMPORARY TABLE tmp_saas_usuario;
