@@ -2207,3 +2207,16 @@ DELETE FROM kapps_db.saas_paquete_precios WHERE paquete_version_id IN (SELECT id
 DELETE FROM kapps_db.saas_paquete_versiones WHERE id IN (SELECT id FROM tmp_saas_usuario);
 DELETE FROM kapps_db.saas_paquetes WHERE tipo='usuario' AND id IN (SELECT paquete_id FROM tmp_saas_usuario);
 DROP TEMPORARY TABLE tmp_saas_usuario;
+
+-- ---------------------------------------------------------------------
+-- 2026-12-31: el horario de una barbería cuenta como configurado solo si alguien lo guardó
+-- (rutas_admin._pasos_barberia cuenta filas barberia_horario en brb_auditoria). Las barberías
+-- existentes con horario ya cargado (p. ej. el horario inicial de crear_barberia_inicial, o un
+-- cliente legacy) reciben esa marca una vez, para no mostrarles de nuevo la guía de primeros pasos.
+-- Solo corre el INSERT para barberías que tienen horario y aún no tienen esa marca. Correr una sola vez.
+-- ---------------------------------------------------------------------
+INSERT INTO brb_auditoria (kapp_id, barberia_id, cita_id, actor, cuenta_id, accion, detalle, fecha_utc)
+SELECT b.kapp_id, b.id, NULL, 'sistema', NULL, 'barberia_horario', 'Horario existente (migración 2026-12-31)', UTC_TIMESTAMP()
+FROM brb_barberias b
+WHERE EXISTS (SELECT 1 FROM brb_horarios h WHERE h.barberia_id = b.id AND h.barbero_id IS NULL)
+  AND NOT EXISTS (SELECT 1 FROM brb_auditoria a WHERE a.barberia_id = b.id AND a.accion = 'barberia_horario');
